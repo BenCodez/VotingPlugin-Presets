@@ -7,8 +7,7 @@
   },
   "match": {
     "domains": [
-      "servers.allaboutminecraft.net",
-      "_no response_"
+      "servers.allaboutminecraft.net"
     ],
     "keywords": [
       "allaboutminecraft",
@@ -39,7 +38,7 @@
     "voteDelay": {
       "type": "string",
       "label": "VoteDelay (blank = omit)",
-      "default": "_No response_"
+      "default": ""
     },
     "waitUntilVoteDelay": {
       "type": "string",
