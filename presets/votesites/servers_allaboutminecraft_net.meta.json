@@ -3,7 +3,7 @@
   "id": "votesite:allaboutminecraft-net",
   "display": {
     "name": "All About Minecraft (generic)",
-    "description": "Generic All About Minecraft VoteSite preset."
+    "description": "Generic All About Minecraft VoteSite preset. The site resets at midnight Europe/Amsterdam. Adjust the reset hour to your server clock and confirm ServiceSite against a received vote."
   },
   "match": {
     "domains": [
