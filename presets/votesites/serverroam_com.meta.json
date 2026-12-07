@@ -7,8 +7,7 @@
   },
   "match": {
     "domains": [
-      "serverroam.com",
-      "_no response_"
+      "serverroam.com"
     ],
     "keywords": [
       "serverroam",
@@ -39,7 +38,7 @@
     "voteDelay": {
       "type": "string",
       "label": "VoteDelay (blank = omit)",
-      "default": "_No response_"
+      "default": ""
     },
     "waitUntilVoteDelay": {
       "type": "string",
