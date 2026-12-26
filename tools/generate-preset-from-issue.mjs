@@ -6,15 +6,14 @@
  *
  * It:
  * - Parses issue form markdown body into fields
+ * - Validates the fields and checks for existing presets
  * - Creates preset files under presets/
- * - Updates index.json via tools/build-index.mjs
  *
  * Inputs are passed through env vars by the workflow.
  */
 
 import fs from "node:fs";
 import path from "node:path";
-import { execSync } from "node:child_process";
 
 /**
  * @param {string} s
@@ -27,6 +26,16 @@ function normDomain(s) {
     .replace(/^https?:\/\//, "")
     .replace(/^www\./, "")
     .replace(/\/.*$/, "");
+}
+
+function validateDomain(value, field) {
+  const domain = normDomain(value);
+  const hostname = domain.replace(/\.$/, "");
+  const validLabel = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+  if (hostname.length > 253 || !hostname.split(".").every((label) => validLabel.test(label))) {
+    throw new Error(`${field} must contain a valid hostname: ${JSON.stringify(value)}`);
+  }
+  return domain;
 }
 
 /**
@@ -72,38 +81,57 @@ function parseIssueForm(body) {
 }
 
 /**
- * Ensures directories exist.
- * @param {string} p
- */
-function mkdirp(p) {
-  fs.mkdirSync(p, { recursive: true });
-}
-
-/**
  * Writes a file if it does not already exist.
  * @param {string} p
  * @param {string} content
  */
 function writeFile(p, content) {
-  mkdirp(path.dirname(p));
-  fs.writeFileSync(p, content, "utf8");
+  fs.mkdirSync(path.dirname(p), { recursive: true });
+  fs.writeFileSync(p, content, { encoding: "utf8", flag: "wx" });
 }
 
-/**
- * @param {string} s
- * @returns {boolean}
- */
-function isBoolStr(s) {
-  const v = String(s || "").trim().toLowerCase();
-  return v === "true" || v === "false";
+function checkOutputPaths(...paths) {
+  for (const outputPath of paths) {
+    if (fs.existsSync(outputPath)) throw new Error(`Preset file already exists: ${outputPath}`);
+  }
 }
 
-/**
- * @param {string} s
- * @returns {boolean}
- */
-function isIntStr(s) {
-  return /^\d+$/.test(String(s || "").trim());
+function domainMatchKey(domain) {
+  return normDomain(domain).replace(/\.$/, "");
+}
+
+function checkDuplicatePresets(repoRoot, presetId, domains = new Map()) {
+  const voteSitesDir = path.join(repoRoot, "presets", "votesites");
+
+  // Use the same ID scope as the registry index, including bundles.
+  for (const [directory, suffix] of [["presets", ".meta.json"], ["bundles", ".bundle.json"]]) {
+    const root = path.join(repoRoot, directory);
+    if (!fs.existsSync(root)) continue;
+
+    for (const entry of fs.readdirSync(root, { recursive: true, withFileTypes: true })) {
+      if (!entry.isFile() || !entry.name.endsWith(suffix)) continue;
+      const file = path.join(entry.parentPath, entry.name);
+      const existing = JSON.parse(fs.readFileSync(file, "utf8"));
+      if (existing.id === presetId) {
+        throw new Error(`Duplicate preset ID: ${presetId} (${path.relative(repoRoot, file)})`);
+      }
+
+      if (!domains.size || !file.startsWith(voteSitesDir + path.sep) || !Array.isArray(existing.match?.domains)) continue;
+      for (const alias of existing.match.domains) {
+        if (typeof alias !== "string") continue;
+        const domain = domains.get(domainMatchKey(alias));
+        if (domain) throw new Error(`Domain ${domain} is already used by ${existing.id}`);
+      }
+    }
+  }
+}
+
+function optionalBoolean(value, field) {
+  const normalized = value.toLowerCase();
+  if (normalized && normalized !== "true" && normalized !== "false") {
+    throw new Error(`${field} must be true or false`);
+  }
+  return normalized;
 }
 
 function main() {
@@ -122,8 +150,8 @@ function main() {
   const kind = process.env.PRESET_KIND || (issueTitle.toLowerCase().includes("reward") ? "reward" : "votesite");
 
   if (kind === "votesite") {
-    const domain = normDomain(fields["Domain (no protocol)"]);
-    const extraDomainsRaw = fields["Extra domains (comma separated)"];
+    const domainInput = fields["Domain (no protocol)"];
+    const extraDomainsRaw = fields["Extra domains (comma separated)"] || "";
     const presetId = (fields["Preset ID"] || "").trim();
     const siteKey = (fields["VoteSite key (siteKey)"] || "").trim();
     const displayName = (fields["Display name (displayName)"] || "").trim();
@@ -131,28 +159,34 @@ function main() {
     const voteUrlDefault = (fields["Default VoteURL placeholder"] || "").trim() || "VOTEURL";
 
     const voteDelay = (fields["VoteDelay (optional)"] || "").trim();
-    const waitUntil = (fields["WaitUntilVoteDelay (optional)"] || "").trim();
-    const daily = (fields["VoteDelayDaily (optional)"] || "").trim();
+    const waitUntil = optionalBoolean(fields["WaitUntilVoteDelay (optional)"] || "", "WaitUntilVoteDelay");
+    const daily = optionalBoolean(fields["VoteDelayDaily (optional)"] || "", "VoteDelayDaily");
     const dailyHour = (fields["VoteDelayDailyHour (optional)"] || "").trim();
 
-    if (!domain) throw new Error("Domain is required");
+    if (!domainInput) throw new Error("Domain is required");
     if (!presetId.startsWith("votesite:")) throw new Error("Preset ID must start with votesite:");
     if (!siteKey) throw new Error("siteKey is required");
     if (!displayName) throw new Error("displayName is required");
     if (!serviceSite) throw new Error("serviceSite is required");
 
-    const domains = [domain];
-    if (extraDomainsRaw) {
-      for (const d of extraDomainsRaw.split(",")) {
-        const nd = normDomain(d);
-        if (nd && !domains.includes(nd)) domains.push(nd);
-      }
+    if (dailyHour && (!/^\d+$/.test(dailyHour) || Number(dailyHour) > 23)) {
+      throw new Error("VoteDelayDailyHour must be a whole number from 0 to 23");
     }
+    if (daily === "false" && dailyHour) throw new Error("VoteDelayDailyHour cannot be set when VoteDelayDaily is false");
 
-    // File slug
+    const domain = validateDomain(domainInput, "Domain");
+    const domains = new Map([[domainMatchKey(domain), domain]]);
+    for (const alias of extraDomainsRaw.split(",")) {
+      if (!alias.trim()) continue;
+      const normalized = validateDomain(alias, "Extra domains");
+      const key = domainMatchKey(normalized);
+      if (!domains.has(key)) domains.set(key, normalized);
+    }
     const slug = domain.replaceAll(".", "_");
 
     const metaPath = path.join(repoRoot, "presets", "votesites", `${slug}.meta.json`);
+    checkOutputPaths(metaPath);
+    checkDuplicatePresets(repoRoot, presetId, domains);
     const meta = {
       schemaVersion: 1,
       id: presetId,
@@ -161,7 +195,7 @@ function main() {
         description: `Generic ${displayName} VoteSite preset.`
       },
       match: {
-        domains,
+        domains: Array.from(domains.values()),
         keywords: [siteKey.toLowerCase(), displayName.toLowerCase()]
       },
       placeholders: {
@@ -170,10 +204,10 @@ function main() {
         serviceSite: { type: "string", label: "ServiceSite", default: serviceSite },
         voteURL: { type: "string", label: "Vote URL", default: voteUrlDefault },
 
-        voteDelay: { type: "string", label: "VoteDelay (blank = omit)", default: voteDelay || "" },
-        waitUntilVoteDelay: { type: "string", label: "WaitUntilVoteDelay (true/false, blank = omit)", default: isBoolStr(waitUntil) ? waitUntil.toLowerCase() : "" },
-        voteDelayDaily: { type: "string", label: "VoteDelayDaily (true/false, blank = omit)", default: isBoolStr(daily) ? daily.toLowerCase() : "" },
-        voteDelayDailyHour: { type: "string", label: "VoteDelayDailyHour (0–23, blank = omit)", default: isIntStr(dailyHour) ? dailyHour : "" }
+        voteDelay: { type: "string", label: "VoteDelay (blank = omit)", default: voteDelay },
+        waitUntilVoteDelay: { type: "string", label: "WaitUntilVoteDelay (true/false, blank = omit)", default: waitUntil },
+        voteDelayDaily: { type: "string", label: "VoteDelayDaily (true/false, blank = omit)", default: daily },
+        voteDelayDailyHour: { type: "string", label: "VoteDelayDailyHour (0–23, blank = omit)", default: dailyHour }
       },
       fragments: [
         { path: "presets/votesites/generic.votesites.yml", mergeInto: "VoteSites" }
@@ -197,6 +231,8 @@ function main() {
     const slug = presetId.replaceAll(":", "_").replaceAll("/", "_");
     const metaPath = path.join(repoRoot, "presets", "rewards", `${slug}.meta.json`);
     const ymlPath = path.join(repoRoot, "presets", "rewards", `${slug}.rewardblock.yml`);
+    checkOutputPaths(metaPath, ymlPath);
+    checkDuplicatePresets(repoRoot, presetId);
 
     const placeholderKey = rewardType === "commands" ? "commands" : "messages";
     const blockKey = rewardType === "commands" ? "commandsBlock" : "messagesBlock";
